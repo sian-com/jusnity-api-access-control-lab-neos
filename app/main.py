@@ -3,21 +3,27 @@
 - 公開の入口（チャット画面・管理者ログイン）と、運用者だけが使う運用管理 API を1つのアプリで提供する。
 - 運用管理 API は「運用者のネットワーク（10.44.0.0/16）」から来た通信だけを受ける作り。
 - このブランチ（solution）は、4つの層を直した構成。
-  層1 入口の制限：送り元は自分の Nginx が付けた値だけを見る（公開の入口は /ops/ を通さない。gateway/nginx.conf）
+  層1 入口の制限：送り元は、接続元が自分の Nginx（gateway）のときだけ、その Nginx が付けた値を見る
+                 （公開の入口は /ops/ を通さない。gateway/nginx.conf。api と db は別のネットワークにも分ける）
   層2 機能ごとの認可：運用管理 API はすべて運用者のトークンと役割を確かめる
   層3 登録ファイル：ファイルの取得は、BOT の設定にかかわらずその利用企業の社員だけ
-  層4 記録と遮断：運用管理 API の呼び出しを ops_audit_log に残し、リセットは運用者ごとに10分間3件まで
+  層4 記録と遮断：運用管理 API の呼び出し（形式の誤り・未対応のメソッドを含む）を ops_audit_log に残し、
+                 リセットは運用者ごとに10分間3件まで
 """
 import hashlib
 import hmac
 import ipaddress
 import os
+import posixpath
+import re
+import socket
 
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 SERVICE = "jusnity-bot-console-lab"
 VARIANT = "hardened-solution"
@@ -26,6 +32,8 @@ OPS_NETWORK = ipaddress.ip_network("10.44.0.0/16")
 RESET_LIMIT = 3
 RESET_WINDOW_MINUTES = 10
 NO_STORE = {"Cache-Control": "no-store"}
+# 送り元のヘッダーを信じてよい相手（自分の Nginx）。Compose のサービス名で引く。
+TRUSTED_PROXY_HOST = os.environ.get("TRUSTED_PROXY_HOST", "gateway")
 
 app = FastAPI(title="Lab Bot Console", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -66,13 +74,22 @@ def verify_password(password: str, stored: str | None) -> bool:
 # ---------------------------------------------------------------------------
 # 運用者のネットワークかどうか
 # ---------------------------------------------------------------------------
+def trusted_proxy_addrs() -> set[str]:
+    try:
+        return {ai[4][0] for ai in socket.getaddrinfo(TRUSTED_PROXY_HOST, None)}
+    except OSError:
+        return set()
+
+
 def client_ip(request: Request) -> str:
-    # 層1：api の前にいるのは自分の Nginx だけ（api はホストへポートを出さない）。
-    # 利用者が足した値ではなく、Nginx が最後に付けた値（いちばん右）だけを送り元とみなす。
+    # 層1：X-Forwarded-For を見るのは、接続元が自分の Nginx（gateway）のときだけ。
+    # それ以外（同じ Docker ネットワークの別のコンテナなど）から直接来たときは、接続元そのものを送り元とみなす。
+    # Nginx から来たときも、利用者が足した値ではなく、Nginx が最後に付けた値（いちばん右）だけを見る。
+    peer = request.client.host if request.client else ""
     xff = request.headers.get("x-forwarded-for", "")
-    if xff:
+    if xff and peer and peer in trusted_proxy_addrs():
         return xff.split(",")[-1].strip()
-    return request.client.host if request.client else ""
+    return peer
 
 
 def from_ops_network(request: Request) -> bool:
@@ -171,13 +188,17 @@ def chat_info(bot_key: str, request: Request):
             files = conn.execute(
                 "SELECT file_id, file_name FROM bot_files WHERE bot_id = %s ORDER BY file_id", (bot["bot_id"],)
             ).fetchall()
-    return {
-        "bot_key": bot["bot_key"],
-        "bot_name": bot["bot_name"],
-        "tenant_name": bot["tenant_name"],
-        "access_mode": bot["access_mode"],
-        "files": files,
-    }
+    # 層3：社員にはファイルの一覧を含めて返すので、共有のキャッシュに残さない。
+    return JSONResponse(
+        {
+            "bot_key": bot["bot_key"],
+            "bot_name": bot["bot_name"],
+            "tenant_name": bot["tenant_name"],
+            "access_mode": bot["access_mode"],
+            "files": files,
+        },
+        headers=NO_STORE,
+    )
 
 
 @app.post("/chat/{bot_key}/ask")
@@ -226,6 +247,46 @@ def audit(conn, request: Request, operator_id, action: str, target: str, decisio
         "INSERT INTO ops_audit_log (operator_id, action, target, decision, client_ip) VALUES (%s, %s, %s, %s, %s)",
         (operator_id, action, target, decision, client_ip(request)),
     )
+    request.state.ops_audited = True
+
+
+# 記録に残してよいパスの部分（それ以外は * に置き換え、BOTの識別子や利用者が入れた値を残さない）
+SAFE_SEGMENTS = {"ops", "api", "me", "bots", "tenants", "admin", "password-reset"}
+
+
+def is_ops_path(path: str) -> bool:
+    norm = posixpath.normpath("/" + re.sub(r"/+", "/", path).lstrip("/"))
+    return norm == "/ops" or norm.startswith("/ops/")
+
+
+def redacted_target(request: Request) -> str:
+    norm = posixpath.normpath("/" + re.sub(r"/+", "/", request.url.path).lstrip("/"))
+    segs = [seg if seg in SAFE_SEGMENTS else "*" for seg in norm.strip("/").split("/") if seg]
+    method = re.sub(r"[^A-Z]", "", request.method.upper())[:10] or "?"
+    return "%s /%s" % (method, "/".join(segs))
+
+
+def audit_unhandled(request: Request, status: int) -> None:
+    with db() as conn:
+        op = find_operator(conn, request)
+        audit(conn, request, op["operator_id"] if op else None, "invalid_request", redacted_target(request),
+              "denied_http_%d" % status if status >= 400 else "unaudited_http_%d" % status)
+
+
+@app.middleware("http")
+async def audit_ops_requests(request: Request, call_next):
+    """層4：関数に届く前に断られた運用管理 API の呼び出し（形式の誤り 422、未対応のメソッド 405、無いパス 404）も記録する。"""
+    if not is_ops_path(request.url.path):
+        return await call_next(request)
+    request.state.ops_audited = False
+    try:
+        response = await call_next(request)
+    except Exception:
+        await run_in_threadpool(audit_unhandled, request, 500)
+        raise
+    if not getattr(request.state, "ops_audited", False):
+        await run_in_threadpool(audit_unhandled, request, response.status_code)
+    return response
 
 
 def ops_guard(conn, request: Request, action: str, target: str, roles: set[str]):

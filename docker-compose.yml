@@ -16,14 +16,19 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+    # db は api とだけつなぐ（gateway からは届かない。internal なので外へも出ない）
+    networks: [data]
 
   api:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_botdesk
+      # 送り元のヘッダーを信じてよい相手（自分の Nginx）。接続元がこのサービスのときだけ X-Forwarded-For を見る
+      TRUSTED_PROXY_HOST: gateway
     depends_on:
       db:
         condition: service_healthy
+    networks: [edge, data]
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,6 +39,14 @@ services:
     ports:
       - "127.0.0.1:${LAB_PORT:-20440}:8080"
       - "127.0.0.1:${LAB_OPS_PORT:-20441}:8081"
+    networks: [edge]
+
+networks:
+  # gateway と api だけ
+  edge: {}
+  # api と db だけ（外へ出ない）
+  data:
+    internal: true
 
 volumes:
   db-data:

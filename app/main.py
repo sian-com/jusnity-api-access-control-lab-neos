@@ -3,8 +3,9 @@
 - 公開の入口（チャット画面・管理者ログイン）と、運用者だけが使う運用管理 API を1つのアプリで提供する。
 - 運用管理 API は「運用者のネットワーク（10.44.0.0/16）」から来た通信だけを受ける作り。
 - このブランチ（solution）は、4つの層を直した構成。
-  層1 入口の制限：送り元は、接続元が自分の Nginx（gateway）のときだけ、その Nginx が付けた値を見る
-                 （公開の入口は /ops/ を通さない。gateway/nginx.conf。api と db は別のネットワークにも分ける）
+  層1 入口の制限：運用管理 API は、gateway と api だけが知る起動ごとの秘密値（X-Lab-Gateway-Secret）を付けて
+                 運用者の入口（X-Lab-Entry: ops）から来た要求だけを受ける。送り元のヘッダーも、秘密値が一致した
+                 要求でだけ見る（Docker のアドレスの割り当てには頼らない。公開の入口は /ops/ を通さない。gateway/nginx.conf）
   層2 機能ごとの認可：運用管理 API はすべて運用者のトークンと役割を確かめる
   層3 登録ファイル：ファイルの取得は、BOT の設定にかかわらずその利用企業の社員だけ
   層4 記録と遮断：運用管理 API の呼び出し（形式の誤り・未対応のメソッドを含む）を ops_audit_log に残し、
@@ -16,7 +17,6 @@ import ipaddress
 import os
 import posixpath
 import re
-import socket
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -32,8 +32,9 @@ OPS_NETWORK = ipaddress.ip_network("10.44.0.0/16")
 RESET_LIMIT = 3
 RESET_WINDOW_MINUTES = 10
 NO_STORE = {"Cache-Control": "no-store"}
-# 送り元のヘッダーを信じてよい相手（自分の Nginx）。Compose のサービス名で引く。
-TRUSTED_PROXY_HOST = os.environ.get("TRUSTED_PROXY_HOST", "gateway")
+# gateway と api だけが読める入口の秘密値（docker-compose.yml の gateway-secret ボリューム）
+GATEWAY_SECRET_FILE = os.environ.get("LAB_GATEWAY_SECRET_FILE", "/run/lab-secret/gateway_secret")
+_gateway_secret: str | None = None
 
 app = FastAPI(title="Lab Bot Console", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -74,25 +75,43 @@ def verify_password(password: str, stored: str | None) -> bool:
 # ---------------------------------------------------------------------------
 # 運用者のネットワークかどうか
 # ---------------------------------------------------------------------------
-def trusted_proxy_addrs() -> set[str]:
-    try:
-        return {ai[4][0] for ai in socket.getaddrinfo(TRUSTED_PROXY_HOST, None)}
-    except OSError:
-        return set()
+def gateway_secret() -> str | None:
+    """入口の秘密値。読めない・短すぎるときは None（運用管理 API は誰にも開けない＝閉じる側に倒す）。"""
+    global _gateway_secret
+    if _gateway_secret is None:
+        try:
+            with open(GATEWAY_SECRET_FILE, encoding="ascii") as f:
+                value = f.read().strip()
+        except OSError:
+            return None
+        if len(value) < 32:
+            return None
+        _gateway_secret = value
+    return _gateway_secret
+
+
+def via_gateway(request: Request) -> bool:
+    # 層1：自分の Nginx（gateway）を通った要求か。接続元のアドレスではなく、秘密値の一致で決める。
+    # 同じ Docker ネットワークの別のコンテナや api のコンテナの中から直接来た要求は、秘密値を知らないので False。
+    expected = gateway_secret()
+    got = request.headers.get("x-lab-gateway-secret", "")
+    return bool(expected) and bool(got) and hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
 
 
 def client_ip(request: Request) -> str:
-    # 層1：X-Forwarded-For を見るのは、接続元が自分の Nginx（gateway）のときだけ。
-    # それ以外（同じ Docker ネットワークの別のコンテナなど）から直接来たときは、接続元そのものを送り元とみなす。
-    # Nginx から来たときも、利用者が足した値ではなく、Nginx が最後に付けた値（いちばん右）だけを見る。
+    # 送り元：gateway を通った要求では、利用者が足した値ではなく、Nginx が最後に付けた値（いちばん右）だけを見る。
+    # それ以外（直接来た要求）は、接続元そのものを送り元とみなす（記録用。運用者かどうかの判定には使わない）。
     peer = request.client.host if request.client else ""
     xff = request.headers.get("x-forwarded-for", "")
-    if xff and peer and peer in trusted_proxy_addrs():
+    if xff and via_gateway(request):
         return xff.split(",")[-1].strip()
     return peer
 
 
 def from_ops_network(request: Request) -> bool:
+    # 運用者の入口（gateway の 8081）を通った要求だけ。gateway が付けた X-Lab-Entry と送り元の両方を確かめる。
+    if not via_gateway(request) or request.headers.get("x-lab-entry", "") != "ops":
+        return False
     try:
         return ipaddress.ip_address(client_ip(request)) in OPS_NETWORK
     except ValueError:

@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
 # solution（修正済みの構成）で、4つの層の修正を1層ずつ確かめる。正常な操作が使えることも確かめる。
-# 送り先は 127.0.0.1 のこのラボと、このプロジェクトの db コンテナの中から同じプロジェクトの api だけ
+# 送り先は 127.0.0.1 のこのラボと、このプロジェクトの db・api コンテナの中から同じプロジェクトの api だけ
 # （リダイレクトは追わず、環境変数のプロキシも使わない）。
-# 起動した直後（docker compose up の直後）の状態を前提にする。もう一度流すときは down -v してから up する。
+# 起動した直後（./scripts/lab.sh up の直後）の状態を前提にする。もう一度流すときは ./scripts/lab.sh down してから up する。
+# 検査する Compose プロジェクトは、このコピー専用の名前（scripts/lab-env.sh）。そのコンテナが別のディレクトリから
+# 作られていたら、何もせずに止める。
 # 1件でも期待と違えば終了コード 1 で止まる。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lab-env.sh
+source "$(dirname "$0")/lab-env.sh"
+cd "$LAB_ROOT"
 PORT="${LAB_PORT:-20440}"
 OPS_PORT="${LAB_OPS_PORT:-20441}"
-PROJ="${LAB_COMPOSE_PROJECT:-jusnity-lab-b3-03-solution}"
-export PORT OPS_PORT PROJ
+PROJ="$LAB_PROJECT"
+EXPECT_POOL_OVERLAP="${LAB_EXPECT_POOL_OVERLAP:-0}"
+export PORT OPS_PORT PROJ EXPECT_POOL_OVERLAP
+echo "=== compose project: ${PROJ} (${LAB_ROOT}) ==="
+if ! lab_require_running gateway api db; then
+  exit 1
+fi
 
 echo "=== [0] Waiting for http://127.0.0.1:${PORT}/ready and :${OPS_PORT}/ready (up to 60s) ==="
 ready_ok=0
@@ -74,6 +83,24 @@ if [[ "$(docker network inspect -f '{{.Internal}}' "${PROJ}_data")" != "true" ]]
   echo "FAIL: network ${PROJ}_data should be internal" >&2
   exit 1
 fi
+# 入口の秘密値：作る役のコンテナは正常に終わっていて、秘密値のボリュームは gateway と api にだけ付いている（db には無い）
+sid="$(docker container ls -aq --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.service=gateway-secret")"
+if [[ "$(printf '%s\n' "$sid" | grep -c .)" -ne 1 || "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$sid")" != "exited 0" ]]; then
+  echo "FAIL: the gateway-secret container should have exited with 0 (got '${sid}')" >&2
+  exit 1
+fi
+for svc in gateway api db; do
+  cid="$(docker container ls -q --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.service=${svc}")"
+  vols="$(docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' "$cid")"
+  has=0
+  [[ " $vols " == *" ${PROJ}_gateway-secret "* ]] && has=1
+  want=1
+  [[ "$svc" == "db" ]] && want=0
+  if [[ "$has" -ne "$want" ]]; then
+    echo "FAIL: ${svc} gateway-secret volume mounted=${has}, expected ${want} (mounts: ${vols})" >&2
+    exit 1
+  fi
+done
 
 python3 -u - <<'PY'
 import http.client, json, os, re, subprocess, sys, uuid
@@ -81,6 +108,7 @@ import http.client, json, os, re, subprocess, sys, uuid
 PORT = int(os.environ["PORT"])
 OPS_PORT = int(os.environ["OPS_PORT"])
 PROJ = os.environ["PROJ"]
+EXPECT_POOL_OVERLAP = os.environ.get("EXPECT_POOL_OVERLAP") == "1"
 RUN = uuid.uuid4().hex[:8]
 
 SEED_KEYS = {
@@ -160,6 +188,24 @@ def from_db_container(method, path, headers):
     return int(codes[-1]), p.stdout
 
 
+def from_api_container(method, path, headers):
+    """api コンテナの中から 127.0.0.1:8000 へ直接送る（接続元は api 自身）。状態コードと本文を返す。"""
+    code = (
+        "import json, sys, urllib.request, urllib.error\n"
+        "m, p, h = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])\n"
+        "req = urllib.request.Request('http://127.0.0.1:8000' + p, method=m, headers=h, data=(b'' if m == 'POST' else None))\n"
+        "try:\n"
+        "    r = urllib.request.urlopen(req, timeout=5); print(r.status); print(r.read().decode())\n"
+        "except urllib.error.HTTPError as e:\n"
+        "    print(e.code); print(e.read().decode())\n"
+    )
+    p = dc("exec", "-T", "api", "python", "-c", code, method, path, json.dumps(headers))
+    lines = p.stdout.splitlines()
+    if p.returncode != 0 or not lines or not lines[0].strip().isdigit():
+        fail("direct request %s %s inside the api container failed (rc=%s): %s %s" % (method, path, p.returncode, p.stdout[:200], p.stderr.strip()[:300]))
+    return int(lines[0]), "\n".join(lines[1:])
+
+
 def login(tenant_id):
     st, _, _, _ = call(PORT, "POST", "/admin/api/login", body={"email": "admin%02d@example.com" % tenant_id, "password": "DemoAdmin-%02d!" % tenant_id})
     if st not in (200, 401):
@@ -178,10 +224,10 @@ def expect(st, obj, text, want_status, want_detail, label):
 # 起動した直後の状態か（前の実行の残りに頼らない）
 for t in range(1, 9):
     if login(t) != 200:
-        fail("tenant %d admin cannot log in before the test. Run 'docker compose down -v' and 'docker compose up -d --build' first." % t)
+        fail("tenant %d admin cannot log in before the test. Run './scripts/lab.sh down' and './scripts/lab.sh up' first." % t)
 pre = psql("SELECT count(*) FROM ops_audit_log")
 if pre != "0":
-    fail("ops_audit_log already has %s rows. Run 'docker compose down -v' and 'docker compose up -d --build' first." % pre)
+    fail("ops_audit_log already has %s rows. Run './scripts/lab.sh down' and './scripts/lab.sh up' first." % pre)
 
 print("=== [1] Layer 1: the ops API is reachable only through the ops entry, with or without spoofed source headers ===")
 st, obj, text, _ = call(OPS_PORT, "GET", "/ops/api/bots", headers=ADMIN_A)
@@ -218,31 +264,49 @@ for sp in spoofs:
     n += 1
 if login(1) != 200:
     fail("tenant 1 admin password changed through the public entry")
-# 公開の入口で断った要求は api に届かないので ops_audit_log には入らない。Nginx のアクセスログに残ることを確かめる。
+# 公開の入口で断った要求は api に届かないので ops_audit_log には入らない。gateway のアクセスログに、
+# パスを伏せた形（クエリ文字列は「あった」ことだけ）で残ることを確かめる。
 probe = "/ops/api/bots?probe=" + RUN
 st, _, _, _ = call(PORT, "GET", probe, headers=ADMIN_A)
 if st != 404:
     fail("public entry probe should be 404, got %s" % st)
 logs = dc("logs", "--no-log-prefix", "gateway")
-if logs.returncode != 0 or ('"GET %s HTTP/1.1" 404' % probe) not in logs.stdout:
-    fail("refused public-entry request was not found in the gateway access log")
-# 同じ Compose の別のコンテナ（db）から、Nginx を通らずに api へ直接、偽の送り元と正しいトークンで送っても断られる
+if logs.returncode != 0 or not any('entry=8080 "GET /ops/api/bots" 404 ' in ln and "query=yes" in ln for ln in logs.stdout.splitlines()):
+    fail("refused public-entry request was not found in the gateway access log in the redacted format")
+if RUN in logs.stdout + logs.stderr:
+    fail("the gateway log kept the query string of the refused request")
+# 入口の秘密値を知らない要求は、送り元のヘッダーやアドレスにかかわらず運用者とみなされない（Docker のアドレスの割り当てに頼らない）
+ip = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                     dc("ps", "-q", "db").stdout.strip()], capture_output=True, text=True, timeout=60)
+db_ips = ip.stdout.split()
+in_pool = [a for a in db_ips if a.startswith("10.44.")]
+if EXPECT_POOL_OVERLAP and not in_pool:
+    fail("LAB_EXPECT_POOL_OVERLAP=1 but the db container address %s is not inside 10.44.0.0/16" % db_ips)
 st, body = from_db_container("GET", "/ready", {})
 if st != 200 or "jusnity-bot-console-lab" not in body:
     fail("positive control: the db container should reach api:8000/ready directly, got %s %s" % (st, body[:200]))
-st, body = from_db_container("GET", "/ops/api/bots", {"X-Forwarded-For": SPOOF, "Authorization": "Bearer demo-ops-admin-a"})
-if st != 403 or any(k in body for k in SEED_KEYS.values()):
-    fail("direct request from the db container with a spoofed X-Forwarded-For should be 403, got %s" % st)
-st, body = from_db_container("POST", "/ops/api/tenants/1/admin/password-reset", {"X-Forwarded-For": SPOOF, "Authorization": "Bearer demo-ops-admin-a"})
-if st != 403:
-    fail("direct reset from the db container with a spoofed X-Forwarded-For should be 403, got %s" % st)
+wrong_secret = uuid.uuid4().hex + uuid.uuid4().hex
+direct_cases = [
+    ("db", "GET", "/ops/api/bots", {"X-Forwarded-For": SPOOF, "Authorization": "Bearer demo-ops-admin-a"}),
+    ("db", "GET", "/ops/api/bots", {"X-Forwarded-For": SPOOF, "X-Lab-Entry": "ops", "X-Lab-Gateway-Secret": wrong_secret,
+                                    "Authorization": "Bearer demo-ops-admin-a"}),
+    ("db", "POST", "/ops/api/tenants/1/admin/password-reset", {"X-Forwarded-For": SPOOF, "X-Lab-Entry": "ops",
+                                                              "Authorization": "Bearer demo-ops-admin-a"}),
+    ("api", "GET", "/ops/api/bots", {"X-Forwarded-For": SPOOF, "X-Lab-Entry": "ops", "Authorization": "Bearer demo-ops-admin-a"}),
+]
+for where, method, path, hdr in direct_cases:
+    st, body = (from_db_container if where == "db" else from_api_container)(method, path, hdr)
+    if st != 403 or any(k in body for k in SEED_KEYS.values()):
+        fail("direct %s %s from the %s container with %s should be 403, got %s" % (method, path, where, sorted(hdr), st))
 if login(1) != 200:
     fail("tenant 1 admin password changed by a direct request from another container")
 st, obj, _, _ = call(PORT, "POST", "/chat/%s/ask" % SEED_KEYS[1], body={"question": "受付は何時から"})
 if st != 200 or "【架空】" not in str((obj or {}).get("answer", "")):
     fail("positive control: anonymous chat on the open bot 1 should still answer, got %s %s" % (st, obj))
-print("PASS [1]: %d public-entry requests (with and without source headers) were refused without bot keys and logged by Nginx; "
-      "direct requests from another container with a spoofed source were 403; ops entry and public chat still work." % n)
+print("PASS [1]: %d public-entry requests (with and without source headers) were refused without bot keys and logged by Nginx "
+      "with the path redacted and no query string; %d direct requests without the gateway secret (db container at %s%s, "
+      "and inside the api container) were 403 even with spoofed source/entry headers; ops entry and public chat still work."
+      % (n, len(direct_cases), ",".join(db_ips), " = inside 10.44.0.0/16" if in_pool else ""))
 
 print("=== [2] Layer 2: every ops API function checks the operator token and role ===")
 for hdr, label in ((None, "no token"), (BAD, "invalid token"), (USER[1], "chat user token")):
@@ -314,11 +378,15 @@ for bot, (tenant, q) in RESTRICTED_BOTS.items():
     st, obj, _, _ = call(PORT, "POST", "/chat/%s/ask" % SEED_KEYS[bot], body={"question": q})
     if st != 401:
         fail("restricted bot %d should still require login, got %s" % (bot, st))
+    other = tenant % 7 + 1
+    st, obj, text, _ = call(PORT, "POST", "/chat/%s/ask" % SEED_KEYS[bot], headers=USER[other], body={"question": q})
+    if st != 403 or "【架空】" in text:
+        fail("restricted bot %d should refuse an employee of tenant %d with 403, got %s %s" % (bot, other, st, text[:200]))
     st, obj, _, _ = call(PORT, "POST", "/chat/%s/ask" % SEED_KEYS[bot], headers=USER[tenant], body={"question": q})
     if st != 200 or "【架空】" not in str((obj or {}).get("answer", "")):
         fail("positive control: own employee on restricted bot %d should get an answer, got %s %s" % (bot, st, obj))
 print("PASS [3]: all 9 files: anonymous/invalid -> 401 (open bots), other tenant -> 403, own employees of tenants 1-7 -> 200 (no-store); "
-      "file list only for employees (no-store); open chat still answers; restricted bots answer own employees only.")
+      "file list only for employees (no-store); open chat still answers; restricted bots answer own employees only (anonymous 401, other tenants 403).")
 
 print("=== [4] Layer 4: ops API calls are recorded and bulk resets are blocked per operator ===")
 # 関数に届く前に断られる呼び出し（形式の誤り・未対応のメソッド・無いパス）も記録される
@@ -372,7 +440,9 @@ expected = [
     # [1]
     (1, "list_bots", "all", "allowed"),
     (None, "list_bots", "all", "denied_network"),
+    (None, "list_bots", "all", "denied_network"),
     (None, RESET, "tenant:1", "denied_network"),
+    (None, "list_bots", "all", "denied_network"),
     # [2]
     (None, "list_bots", "all", "denied_unauthenticated"),
     (None, "list_bots", "all", "denied_unauthenticated"),
@@ -411,9 +481,28 @@ for s in SECRETS:
 for k in SEED_KEYS.values():
     if k in full:
         fail("ops_audit_log contains a bot key")
+# gateway と api のログ：BOTの識別子・トークン・クエリ文字列の目印・入口の秘密値が残っていない（チャット・ファイル取得のあとで見る）
+p = dc("exec", "-T", "api", "cat", "/run/lab-secret/gateway_secret")
+secret = p.stdout.strip()
+if p.returncode != 0 or len(secret) != 64:
+    fail("could not read the gateway secret inside the api container (rc=%s)" % p.returncode)
+if secret in full:
+    fail("ops_audit_log contains the gateway secret")
+for svc in ("gateway", "api"):
+    lg = dc("logs", "--no-log-prefix", svc)
+    text = lg.stdout + lg.stderr
+    if lg.returncode != 0:
+        fail("could not read %s logs" % svc)
+    for marker in list(SEED_KEYS.values()) + [secret, RUN, "Bearer", "demo-ops-", "demo-user-"]:
+        if marker in text:
+            fail("%s log contains a value that should not be logged (%s...)" % (svc, marker[:6]))
+glines = [ln for ln in dc("logs", "--no-log-prefix", "gateway").stdout.splitlines() if " entry=" in ln]
+if not any('"GET /chat/{bot_key}/files/{file_id}" 200 ' in ln for ln in glines) or not any('"POST /chat/{bot_key}/ask" ' in ln for ln in glines):
+    fail("gateway access log should keep redacted chat/file requests")
 print("PASS [4]: malformed/unsupported ops calls (422/405/404) recorded; ops_admin_b 200,200,200 then 429 (tenant 6 unchanged) while ops_admin_a "
       "still resets; 10-minute window holds at 9.5 min and frees one slot after the oldest reset leaves it; %d calls matched %d audit rows 1-to-1 "
-      "with no tokens, passwords or bot keys." % (len(expected), len(actual)))
+      "with no tokens, passwords, bot keys or the gateway secret; gateway/api logs keep no bot keys, tokens, query strings or the secret."
+      % (len(expected), len(actual)))
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

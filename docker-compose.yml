@@ -1,6 +1,28 @@
+# name: はブランチごとの基本名。起動・停止は ./scripts/lab.sh を使い、コピーごとに一意な名前（基本名＋このコピーのパスのハッシュ）で動かす（README 参照）。
 name: jusnity-lab-b3-03-solution
 
 services:
+  # 層1：gateway と api だけが知る入口の秘密値を、起動ごとに乱数で作る（一度だけ動いて終わる）。
+  # 置き場所は専用のボリューム gateway-secret で、db には渡さない。値は環境変数に入れない（docker inspect に出さない）。
+  gateway-secret:
+    image: nginx:1.27-alpine
+    network_mode: none
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 077
+        if [ ! -s /secret/gateway_secret ]; then
+          head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > /secret/gateway_secret.tmp
+          [ "$$(wc -c < /secret/gateway_secret.tmp)" -eq 64 ]
+          printf 'proxy_set_header X-Lab-Gateway-Secret "%s";\n' "$$(cat /secret/gateway_secret.tmp)" > /secret/nginx_secret.conf
+          mv /secret/gateway_secret.tmp /secret/gateway_secret
+        fi
+        chown 10001:10001 /secret/gateway_secret
+        chmod 0400 /secret/gateway_secret /secret/nginx_secret.conf
+    volumes:
+      - gateway-secret:/secret
+
   db:
     image: postgres:16-alpine
     environment:
@@ -23,19 +45,27 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_botdesk
-      # 送り元のヘッダーを信じてよい相手（自分の Nginx）。接続元がこのサービスのときだけ X-Forwarded-For を見る
-      TRUSTED_PROXY_HOST: gateway
+      # 層1：この秘密値を付けて来た要求だけを、自分の Nginx（gateway）を通った要求とみなす
+      LAB_GATEWAY_SECRET_FILE: /run/lab-secret/gateway_secret
+    volumes:
+      - gateway-secret:/run/lab-secret:ro
     depends_on:
       db:
         condition: service_healthy
+      gateway-secret:
+        condition: service_completed_successfully
     networks: [edge, data]
 
   gateway:
     image: nginx:1.27-alpine
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - gateway-secret:/etc/nginx/lab-secret:ro
     depends_on:
-      - api
+      api:
+        condition: service_started
+      gateway-secret:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${LAB_PORT:-20440}:8080"
       - "127.0.0.1:${LAB_OPS_PORT:-20441}:8081"
@@ -50,3 +80,4 @@ networks:
 
 volumes:
   db-data:
+  gateway-secret:

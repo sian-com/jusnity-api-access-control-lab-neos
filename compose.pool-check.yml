@@ -1,0 +1,15 @@
+# 層1の確認用（任意）：Docker のネットワークを、わざと「運用者のネットワーク」（10.44.0.0/16）と重なるアドレスにする。
+# db などのコンテナのアドレスが 10.44.0.0/16 に入っても、api への直接の要求が運用者とみなされないことを確かめるために使う。
+#   LAB_COMPOSE_OVERRIDE=compose.pool-check.yml ./scripts/lab.sh up
+#   LAB_COMPOSE_OVERRIDE=compose.pool-check.yml LAB_EXPECT_POOL_OVERLAP=1 ./scripts/verify_fixed.sh
+#   LAB_COMPOSE_OVERRIDE=compose.pool-check.yml ./scripts/lab.sh down
+# この2つのサブネットを手元の別の Docker ネットワークが使っていると起動に失敗する（そのときは数字を変える）。
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 10.44.20.0/24
+  data:
+    ipam:
+      config:
+        - subnet: 10.44.10.0/24

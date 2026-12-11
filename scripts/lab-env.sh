@@ -8,6 +8,9 @@
 # 名前を自分で決めたいときは LAB_COMPOSE_PROJECT を指定する。シェルに別の COMPOSE_PROJECT_NAME が残っているときは、
 # 別のコピーの名前を引き継いだおそれがあるので止める。
 # どの名前でも、そのプロジェクトのコンテナが別の作業ディレクトリから作られていたら止める（lab_check_owner）。
+# コンテナが無くボリュームだけが残っているときは、Compose がボリュームに作業ディレクトリのラベルを付けないため、
+# 名前がこのコピー既定の名前（パスのハッシュ付き）のときだけ自分の残りとみなし、それ以外（LAB_COMPOSE_PROJECT で
+# 別の名前を指定したなど）は、別のコピーのボリュームを消したり再利用したりしないように止める。
 
 LAB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 LAB_BASE="$(sed -n 's/^name:[[:space:]]*\([a-z0-9][a-z0-9_-]*\)[[:space:]]*$/\1/p' "${LAB_ROOT}/docker-compose.yml" | head -n 1)"
@@ -43,8 +46,14 @@ fi
 
 # このプロジェクト名のコンテナ（停止中を含む）が、すべてこのコピーのディレクトリから作られているか。
 # 1つでも別のディレクトリのものがあれば、起動・削除・検査をせずに止める。
+# あわせて、このプロジェクト名のボリュームを確かめる（Compose はボリュームに作業ディレクトリのラベルを付けない）。
+#   - コンテナがあれば、ボリュームはそのコンテナ（このコピーのもの）と同じプロジェクトのものとして扱う
+#   - コンテナが無くボリュームだけが残っている場合：
+#       名前がこのコピー既定の名前なら、このコピーの前回の残り（down -v をしていない）として知らせて続ける
+#       （up ではその DB をそのまま使うので、reproduce.sh・verify_fixed.sh は「起動直後ではない」と止まる）
+#       別の名前（LAB_COMPOSE_PROJECT で指定）なら、どのコピーのものか確かめられないので止める
 lab_check_owner() {
-  local ids id wd
+  local ids id wd vols
   ids="$(docker container ls -aq --filter "label=com.docker.compose.project=${LAB_PROJECT}")"
   for id in $ids; do
     wd="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id")"
@@ -54,6 +63,17 @@ lab_check_owner() {
       return 1
     fi
   done
+  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=${LAB_PROJECT}")"
+  if [[ -n "$vols" && -z "$ids" ]]; then
+    if [[ "$LAB_PROJECT" != "$LAB_DEFAULT_PROJECT" ]]; then
+      echo "ERROR: compose project '${LAB_PROJECT}' has volumes without containers: $(printf '%s ' $vols)" >&2
+      echo "       Docker does not record which directory created a volume, so this copy (${LAB_ROOT}) cannot confirm they are its own." >&2
+      echo "       Refusing to touch them. Unset LAB_COMPOSE_PROJECT to use this copy's own name '${LAB_DEFAULT_PROJECT}'," >&2
+      echo "       or remove them from the copy that created them ('./scripts/lab.sh down' there)." >&2
+      return 1
+    fi
+    echo "NOTE: volumes left from a previous run of this copy (no 'down -v'): $(printf '%s ' $vols)" >&2
+  fi
   return 0
 }
 

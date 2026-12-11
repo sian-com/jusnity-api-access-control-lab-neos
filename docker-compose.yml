@@ -2,7 +2,9 @@
 name: jusnity-lab-b3-03-solution
 
 services:
-  # 層1：gateway と api だけが知る入口の秘密値を、起動ごとに乱数で作る（一度だけ動いて終わる）。
+  # 層1：gateway と api だけが知る入口の秘密値を、起動のたびに乱数で作り直す（一度だけ動いて終わる）。
+  # 前の値は上書きして残さない。./scripts/lab.sh up は全コンテナを作り直す（--force-recreate）ので、
+  # このサービスが終わってから起動する gateway と api は、必ず今回の新しい値を読む。
   # 置き場所は専用のボリューム gateway-secret で、db には渡さない。値は環境変数に入れない（docker inspect に出さない）。
   gateway-secret:
     image: nginx:1.27-alpine
@@ -12,14 +14,13 @@ services:
       - |
         set -eu
         umask 077
-        if [ ! -s /secret/gateway_secret ]; then
-          head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > /secret/gateway_secret.tmp
-          [ "$$(wc -c < /secret/gateway_secret.tmp)" -eq 64 ]
-          printf 'proxy_set_header X-Lab-Gateway-Secret "%s";\n' "$$(cat /secret/gateway_secret.tmp)" > /secret/nginx_secret.conf
-          mv /secret/gateway_secret.tmp /secret/gateway_secret
-        fi
-        chown 10001:10001 /secret/gateway_secret
-        chmod 0400 /secret/gateway_secret /secret/nginx_secret.conf
+        head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > /secret/gateway_secret.tmp
+        [ "$$(wc -c < /secret/gateway_secret.tmp)" -eq 64 ]
+        printf 'proxy_set_header X-Lab-Gateway-Secret "%s";\n' "$$(cat /secret/gateway_secret.tmp)" > /secret/nginx_secret.conf.tmp
+        chown 10001:10001 /secret/gateway_secret.tmp
+        chmod 0400 /secret/gateway_secret.tmp /secret/nginx_secret.conf.tmp
+        mv -f /secret/nginx_secret.conf.tmp /secret/nginx_secret.conf
+        mv -f /secret/gateway_secret.tmp /secret/gateway_secret
     volumes:
       - gateway-secret:/secret
 

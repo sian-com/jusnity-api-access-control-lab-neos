@@ -337,12 +337,13 @@ print("PASS [2]: no/invalid/chat-user tokens -> 401, ops_viewer reset -> 403 (pa
 print("=== [3] Layer 3: registered files only for employees of the bot's tenant ===")
 for bot, fid, tenant in FILES:
     path = "/chat/%s/files/%d" % (SEED_KEYS[bot], fid)
-    if bot in OPEN_BOTS:
-        for hdr, label in ((None, "anonymous"), (BAD, "invalid token")):
-            st, obj, text, _ = call(PORT, "GET", path, headers=hdr)
-            expect(st, obj, text, 401, "login_required", "file %d on open bot %d by %s" % (fid, bot, label))
-            if "FILE-%d" % fid in text:
-                fail("file %d content leaked to %s" % (fid, label))
+    # 匿名・無効なトークンは、BOT の access_mode にかかわらず 401（open の6件も restricted の 102・106・108 も）
+    mode = "open" if bot in OPEN_BOTS else "restricted"
+    for hdr, label in ((None, "anonymous"), (BAD, "invalid token")):
+        st, obj, text, _ = call(PORT, "GET", path, headers=hdr)
+        expect(st, obj, text, 401, "login_required", "file %d on %s bot %d by %s" % (fid, mode, bot, label))
+        if "FILE-%d" % fid in text:
+            fail("file %d content leaked to %s" % (fid, label))
     # 別の利用企業の社員は断られる（open の BOT でも）
     other = tenant % 7 + 1
     st, obj, text, _ = call(PORT, "GET", path, headers=USER[other])
@@ -385,7 +386,7 @@ for bot, (tenant, q) in RESTRICTED_BOTS.items():
     st, obj, _, _ = call(PORT, "POST", "/chat/%s/ask" % SEED_KEYS[bot], headers=USER[tenant], body={"question": q})
     if st != 200 or "【架空】" not in str((obj or {}).get("answer", "")):
         fail("positive control: own employee on restricted bot %d should get an answer, got %s %s" % (bot, st, obj))
-print("PASS [3]: all 9 files: anonymous/invalid -> 401 (open bots), other tenant -> 403, own employees of tenants 1-7 -> 200 (no-store); "
+print("PASS [3]: all 9 files: anonymous/invalid -> 401 (open and restricted bots), other tenant -> 403, own employees of tenants 1-7 -> 200 (no-store); "
       "file list only for employees (no-store); open chat still answers; restricted bots answer own employees only (anonymous 401, other tenants 403).")
 
 print("=== [4] Layer 4: ops API calls are recorded and bulk resets are blocked per operator ===")

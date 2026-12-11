@@ -1,3 +1,4 @@
+# name: はブランチごとの基本名。起動・停止は ./scripts/lab.sh を使い、コピーごとに一意な名前（基本名＋このコピーのパスのハッシュ）で動かす（README 参照）。
 name: jusnity-lab-b3-03-main
 
 services:

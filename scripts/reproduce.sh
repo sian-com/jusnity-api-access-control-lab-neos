@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # main（脆弱性のある構成）で4つの層の欠陥が成り立つことを確かめる。
 # 送り先は 127.0.0.1 のこのラボだけ（リダイレクトは追わず、環境変数のプロキシも使わない）。
-# 起動した直後（docker compose up の直後）の状態を前提にする。もう一度流すときは down -v してから up する。
+# 起動した直後（./scripts/lab.sh up の直後）の状態を前提にする。もう一度流すときは ./scripts/lab.sh down してから up する。
+# 検査する Compose プロジェクトは、このコピー専用の名前（scripts/lab-env.sh）。そのコンテナが別のディレクトリから
+# 作られていたら、何もせずに止める。
 # 1件でも期待と違えば終了コード 1 で止まる。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lab-env.sh
+source "$(dirname "$0")/lab-env.sh"
+cd "$LAB_ROOT"
 PORT="${LAB_PORT:-20440}"
 OPS_PORT="${LAB_OPS_PORT:-20441}"
-PROJ="${LAB_COMPOSE_PROJECT:-jusnity-lab-b3-03-main}"
+PROJ="$LAB_PROJECT"
 export PORT OPS_PORT PROJ
+echo "=== compose project: ${PROJ} (${LAB_ROOT}) ==="
+if ! lab_require_running gateway api db; then
+  exit 1
+fi
 
 echo "=== [0] Waiting for http://127.0.0.1:${PORT}/ready and :${OPS_PORT}/ready (up to 60s) ==="
 ready_ok=0
@@ -110,7 +118,7 @@ RESET_TENANTS = list(range(3, 15))  # 層2で13・14、層4で3〜12をリセッ
 not_fresh = [t for t in RESET_TENANTS if login(t) != 200]
 if not_fresh:
     fail("tenant admins %s cannot log in before the test (already reset by an earlier run?). "
-         "Run 'docker compose down -v' and 'docker compose up -d --build' first." % not_fresh)
+         "Run './scripts/lab.sh down' and './scripts/lab.sh up' first." % not_fresh)
 audit_before = psql_int("SELECT count(*) FROM ops_audit_log")
 SPOOF = "10.44.0.10"
 

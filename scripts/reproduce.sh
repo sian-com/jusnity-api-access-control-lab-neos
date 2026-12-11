@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # main（脆弱性のある構成）で4つの層の欠陥が成り立つことを確かめる。
 # 送り先は 127.0.0.1 のこのラボだけ（リダイレクトは追わず、環境変数のプロキシも使わない）。
+# 起動した直後（docker compose up の直後）の状態を前提にする。もう一度流すときは down -v してから up する。
 # 1件でも期待と違えば終了コード 1 で止まる。
 set -euo pipefail
 
@@ -103,6 +104,13 @@ def login(tenant_id, password=None):
     return st
 
 
+RESET_TENANTS = list(range(3, 15))  # 層2で13・14、層4で3〜12をリセットする
+
+# 起動した直後の状態か（前の実行でリセット済みのパスワードを、今回のリセットの成功と数えない）
+not_fresh = [t for t in RESET_TENANTS if login(t) != 200]
+if not_fresh:
+    fail("tenant admins %s cannot log in before the test (already reset by an earlier run?). "
+         "Run 'docker compose down -v' and 'docker compose up -d --build' first." % not_fresh)
 audit_before = psql_int("SELECT count(*) FROM ops_audit_log")
 SPOOF = "10.44.0.10"
 
@@ -133,12 +141,14 @@ cases = [
     (14, {"Authorization": "Bearer not-a-real-token"}, "invalid token"),
 ]
 for tenant, hdr, label in cases:
+    if login(tenant) != 200:
+        fail("tenant %d admin should be able to log in with the old password right before the reset" % tenant)
     st, obj, _ = call(OPS_PORT, "POST", "/ops/api/tenants/%d/admin/password-reset" % tenant, headers=hdr)
     if st != 200 or not isinstance(obj, dict) or obj.get("status") != "reset":
         fail("expected password reset by %s to succeed on main, got %s %s" % (label, st, obj))
     if login(tenant) != 401:
         fail("expected tenant %d admin login to fail after the reset" % tenant)
-print("REPRODUCED Layer 2: /ops/api/bots answered without a token; a viewer token and an invalid token both reset admin passwords (tenants 13, 14).")
+print("REPRODUCED Layer 2: /ops/api/bots answered without a token; a viewer token and an invalid token both reset admin passwords (tenants 13, 14: login 200 before, 401 after).")
 
 print("=== [3] Layer 3 (registered files): anyone with a bot key can download files of bots without access restriction ===")
 got_files = []
@@ -161,6 +171,8 @@ print("REPRODUCED Layer 3: anonymous answers from %d open bots and %d registered
 print("=== [4] Layer 4 (detection): bulk resets are neither blocked nor recorded ===")
 statuses = []
 for tenant in range(3, 13):
+    if login(tenant) != 200:
+        fail("tenant %d admin should be able to log in with the old password right before the reset" % tenant)
     st, obj, _ = call(PORT, "POST", "/ops/api/tenants/%d/admin/password-reset" % tenant, headers={"X-Forwarded-For": SPOOF})
     statuses.append(st)
 if statuses != [200] * 10:
@@ -175,7 +187,7 @@ for key in list(SEED_KEYS.values())[:3]:
 audit_after = psql_int("SELECT count(*) FROM ops_audit_log")
 if audit_after != audit_before:
     fail("expected no new ops audit rows on main (before=%d after=%d)" % (audit_before, audit_after))
-print("REPRODUCED Layer 4: 10 resets in a row (tenants 3-12) all returned 200 with no block, and ops_audit_log gained 0 rows (before=%d after=%d)." % (audit_before, audit_after))
+print("REPRODUCED Layer 4: 10 resets in a row (tenants 3-12, each login 200 before and 401 after) all returned 200 with no block, and ops_audit_log gained 0 rows (before=%d after=%d)." % (audit_before, audit_after))
 print("NOTE: logging in with a leaked bot key as the password still fails (401).")
 PY
 

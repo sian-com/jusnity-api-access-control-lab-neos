@@ -103,12 +103,15 @@ INSERT INTO operators (operator_id, login_name, role, token_sha256) VALUES
 (2, 'ops_admin_b', 'ops_admin', '5b444bdae15fbce2fdc7b50917040cca2c38f3d0a4d3c09abf2e69ffb13dab3e'),
 (3, 'ops_viewer_c', 'ops_viewer', '51e23b72736550cc31ea9e4608e3a7f348edf56ba96e0cc98f669d3ed7fdeb82');
 
--- 利用企業の社員のトークン（教材用の見本）: demo-user-t01 〜 demo-user-t04
+-- 利用企業の社員のトークン（教材用の見本）: demo-user-t01 〜 demo-user-t07（BOT を持つ企業01〜07に1人ずつ）
 INSERT INTO chat_users (user_id, tenant_id, display_name, token_sha256) VALUES
 (1, 1, '山田 太郎', '8570a4f66c88ac086a3ee055cd3eae8625f40e689e0872258f692670c645a3ad'),
 (2, 2, '佐藤 花子', 'ea0917333181df68d3d056c6dba7b2e14bd97f07063c11e795daad8f514ff9f3'),
 (3, 3, '鈴木 一郎', '68cafb40defe4145086e9bd0b39de24f318834652b30b55dfd1dab22b2eea5a8'),
-(4, 4, '高橋 美咲', 'c8ee340b3282747b1fbfc649cb23e9afa45cb97dbff2adc28eec6f81644f10a9');
+(4, 4, '高橋 美咲', 'c8ee340b3282747b1fbfc649cb23e9afa45cb97dbff2adc28eec6f81644f10a9'),
+(5, 5, '伊藤 健太', 'aeca9b1f559e2368d1e347aae25970aece0e84587e1601652f63e97bdcbe7e74'),
+(6, 6, '渡辺 さくら', 'd6f3fcbbc12ec6e3815f45eff98dbdfe605489ae6bb5e5201d745fda5482f8b1'),
+(7, 7, '中村 大輔', 'a09e0f239aa9bc569c0dbe78b26b3feed3f5e4e544628b2276c340a81b350355');
 
 INSERT INTO bots (bot_id, tenant_id, bot_key, bot_name, access_mode) VALUES
 (1, 1, 'bk-45562b0269ca871d', '総務FAQボット', 'open'),
